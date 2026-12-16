@@ -18,7 +18,7 @@ use crate::auth::encrypt_password;
 use crate::error::{Error, Result};
 use crate::hid;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Config {
     pub host: String,
     pub username: String,
@@ -31,10 +31,6 @@ pub struct Config {
     /// entirely. Any requested file must canonicalize to a path inside this
     /// directory (after `..` and symlink resolution).
     pub iso_dir: Option<std::path::PathBuf>,
-    /// TTY device on the NanoKVM whose TX line is wired to an external
-    /// power-relay trigger. `Some("/dev/ttyS2")` enables
-    /// `external_power_reset`; `None` keeps the tool inert.
-    pub uart_reset_device: Option<String>,
 }
 
 pub struct NanoKvmClient {
@@ -60,7 +56,7 @@ impl NanoKvmClient {
         let http = reqwest::Client::builder()
             .danger_accept_invalid_certs(!config.verify_ssl)
             .timeout(std::time::Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::limited(10))
+            .redirect(reqwest::redirect::Policy::none())
             // Don't keep idle keep-alive connections around. The NanoKVM
             // closes the socket after responding, so a pooled connection
             // reused for a later request (notably a multi-GB upload POST
@@ -179,12 +175,7 @@ impl NanoKvmClient {
     /// Make an authenticated REST call, returning the decoded `data` field.
     /// `T = serde_json::Value` returns the raw `data` for endpoints whose
     /// shape we don't care about strictly.
-    async fn request<T>(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> Result<T>
+    async fn request<T>(&self, method: Method, path: &str, body: Option<Value>) -> Result<T>
     where
         T: for<'de> Deserialize<'de> + Default,
     {
@@ -215,12 +206,7 @@ impl NanoKvmClient {
 
     /// Authenticated REST call that ignores the response body apart from the
     /// success code.
-    async fn request_unit(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-    ) -> Result<()> {
+    async fn request_unit(&self, method: Method, path: &str, body: Option<Value>) -> Result<()> {
         let _: Value = self.request(method, path, body).await?;
         Ok(())
     }
@@ -229,10 +215,7 @@ impl NanoKvmClient {
     // Power Control
     // -------------------------------------------------------------------------
 
-    /// Press a virtual ATX button.
-    /// `action`: "power" for the power button, "reset" for the reset button.
-    /// `duration_ms`: hold duration; 800 ≈ short press, 5000 ≈ force-off hold.
-    pub async fn power(&self, action: &str, duration_ms: u32) -> Result<()> {
+    async fn power(&self, action: &str, duration_ms: u32) -> Result<()> {
         self.request_unit(
             Method::POST,
             "/api/vm/gpio",
@@ -267,89 +250,6 @@ impl NanoKvmClient {
         self.request(Method::GET, "/api/vm/gpio", None).await
     }
 
-    /// Drive the NanoKVM's UART TX line low for `duration_ms` via a UART
-    /// break, then release. For setups where the TX line drives an external
-    /// power relay (instead of the ATX header) and the host is wired into
-    /// that relay's NO outlet, this performs a hard power cycle.
-    ///
-    /// Runs over the device's web-terminal WebSocket, using the same JWT auth
-    /// as the rest of the API. Requires `config.uart_reset_device` to be set
-    /// — otherwise returns [`Error::InvalidArgument`].
-    pub async fn external_power_reset(&self, duration_ms: u64) -> Result<()> {
-        use futures_util::{SinkExt, StreamExt};
-
-        let device = self.config.uart_reset_device.as_deref().ok_or_else(|| {
-            Error::InvalidArgument(
-                "external power reset is disabled; set --uart-reset-device to enable".into(),
-            )
-        })?;
-        if !device.starts_with("/dev/") {
-            return Err(Error::InvalidArgument(format!(
-                "refusing non-/dev device path: {device}"
-            )));
-        }
-
-        let scheme = if self.config.use_https { "wss" } else { "ws" };
-        let term_url = format!("{scheme}://{}/api/vm/terminal", self.config.host);
-        let mut ws = self.connect_ws(&term_url).await?;
-
-        // TIOCSBRK = 0x5427, TIOCCBRK = 0x5428. Python prints the sentinel
-        // only after a successful TIOCCBRK; a thrown exception or kill stops
-        // us from seeing it and we time out instead of reporting fake success.
-        //
-        // The sentinel is concatenated inside Python (`"NKVMOK" + "_8f3c"`)
-        // so the source text — which the PTY echoes back as input — does not
-        // contain the assembled string. Only Python's runtime output does.
-        // That keeps us from being fooled by PTY input echo / line-wrap.
-        let secs = duration_ms as f64 / 1000.0;
-        const SENTINEL_LEFT: &str = "NKVMOK";
-        const SENTINEL_RIGHT: &str = "_8f3c";
-        let sentinel = format!("{SENTINEL_LEFT}{SENTINEL_RIGHT}");
-        let cmd = format!(
-            "python3 -c 'import fcntl,os,time; fd=os.open(\"{device}\", os.O_RDWR|os.O_NOCTTY); fcntl.ioctl(fd, 0x5427); time.sleep({secs}); fcntl.ioctl(fd, 0x5428); os.close(fd); print(\"{SENTINEL_LEFT}\" + \"{SENTINEL_RIGHT}\")'; exit\n"
-        );
-        ws.send(Message::Text(cmd.into()))
-            .await
-            .map_err(|e| Error::Ws(e.to_string()))?;
-
-        // Wait for the sentinel echo. Allow generous slack: shell echo,
-        // python startup on a slow SG2002, the configured break duration,
-        // and the cleanup.
-        let deadline = Duration::from_millis(duration_ms + 8000);
-        let result = tokio::time::timeout(deadline, async {
-            let mut buf = Vec::new();
-            while let Some(msg) = ws.next().await {
-                let m = msg.map_err(|e| Error::Ws(e.to_string()))?;
-                match m {
-                    Message::Binary(b) => buf.extend_from_slice(&b),
-                    Message::Text(t) => buf.extend_from_slice(t.as_bytes()),
-                    Message::Close(_) => break,
-                    _ => {}
-                }
-                // The assembled sentinel only appears in Python's runtime
-                // output, never in the source. A single match means success.
-                if buf
-                    .windows(sentinel.len())
-                    .any(|w| w == sentinel.as_bytes())
-                {
-                    return Ok(());
-                }
-            }
-            Err(Error::Ws(
-                "terminal closed before UART break completed".into(),
-            ))
-        })
-        .await;
-
-        let _ = ws.close(None).await;
-
-        match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(Error::Ws("external power reset timed out".into())),
-        }
-    }
-
     // -------------------------------------------------------------------------
     // HDMI
     // -------------------------------------------------------------------------
@@ -359,15 +259,18 @@ impl NanoKvmClient {
     }
 
     pub async fn reset_hdmi(&self) -> Result<()> {
-        self.request_unit(Method::POST, "/api/vm/hdmi/reset", None).await
+        self.request_unit(Method::POST, "/api/vm/hdmi/reset", None)
+            .await
     }
 
     pub async fn enable_hdmi(&self) -> Result<()> {
-        self.request_unit(Method::POST, "/api/vm/hdmi/enable", None).await
+        self.request_unit(Method::POST, "/api/vm/hdmi/enable", None)
+            .await
     }
 
     pub async fn disable_hdmi(&self) -> Result<()> {
-        self.request_unit(Method::POST, "/api/vm/hdmi/disable", None).await
+        self.request_unit(Method::POST, "/api/vm/hdmi/disable", None)
+            .await
     }
 
     // -------------------------------------------------------------------------
@@ -375,7 +278,11 @@ impl NanoKvmClient {
     // -------------------------------------------------------------------------
 
     /// Paste text via the NanoKVM paste API. Max 1024 chars per call.
-    pub async fn paste_text(&self, text: &str, language: &str) -> Result<()> {
+    pub async fn paste_text(&self, text: &str, layout: Layout) -> Result<()> {
+        let language = match layout {
+            Layout::Us => "",
+            Layout::De => "de",
+        };
         if text.chars().count() > 1024 {
             return Err(Error::InvalidArgument(
                 "text must be 1024 characters or fewer".into(),
@@ -391,7 +298,8 @@ impl NanoKvmClient {
     }
 
     pub async fn reset_hid(&self) -> Result<()> {
-        self.request_unit(Method::POST, "/api/hid/reset", None).await
+        self.request_unit(Method::POST, "/api/hid/reset", None)
+            .await
     }
 
     pub async fn hid_mode(&self) -> Result<String> {
@@ -425,12 +333,8 @@ impl NanoKvmClient {
     }
 
     pub async fn unmount_image(&self) -> Result<()> {
-        self.request_unit(
-            Method::POST,
-            "/api/storage/image/mount",
-            Some(json!({})),
-        )
-        .await
+        self.request_unit(Method::POST, "/api/storage/image/mount", Some(json!({})))
+            .await
     }
 
     pub async fn delete_image(&self, file: &str) -> Result<()> {
@@ -488,23 +392,24 @@ impl NanoKvmClient {
 
         // lstat upfront — refuses non-regular files (FIFO/socket/device) and
         // symlinks before `File::open` can block on them.
-        let pre_meta = tokio::fs::symlink_metadata(local_path).await.map_err(|e| {
-            Error::InvalidArgument(format!("cannot stat {local_path}: {e}"))
-        })?;
+        let pre_meta = tokio::fs::symlink_metadata(local_path)
+            .await
+            .map_err(|e| Error::InvalidArgument(format!("cannot stat {local_path}: {e}")))?;
         if !pre_meta.file_type().is_file() {
             return Err(Error::InvalidArgument(format!(
                 "{local_path} is not a regular file (or is a symlink)"
             )));
         }
 
-        let mut file = tokio::fs::File::open(local_path).await.map_err(|e| {
-            Error::InvalidArgument(format!("cannot open {local_path}: {e}"))
-        })?;
+        let mut file = tokio::fs::File::open(local_path)
+            .await
+            .map_err(|e| Error::InvalidArgument(format!("cannot open {local_path}: {e}")))?;
 
         // fstat via the fd — catches a swap between lstat and open.
-        let meta = file.metadata().await.map_err(|e| {
-            Error::InvalidArgument(format!("cannot stat {local_path}: {e}"))
-        })?;
+        let meta = file
+            .metadata()
+            .await
+            .map_err(|e| Error::InvalidArgument(format!("cannot stat {local_path}: {e}")))?;
         if !meta.file_type().is_file() {
             return Err(Error::InvalidArgument(format!(
                 "{local_path} is not a regular file"
@@ -512,14 +417,11 @@ impl NanoKvmClient {
         }
 
         let canonical_dir = tokio::fs::canonicalize(iso_dir).await.map_err(|e| {
-            Error::InvalidArgument(format!(
-                "iso-dir {} unreadable: {e}",
-                iso_dir.display()
-            ))
+            Error::InvalidArgument(format!("iso-dir {} unreadable: {e}", iso_dir.display()))
         })?;
-        let canonical_path = tokio::fs::canonicalize(local_path).await.map_err(|e| {
-            Error::InvalidArgument(format!("cannot resolve {local_path}: {e}"))
-        })?;
+        let canonical_path = tokio::fs::canonicalize(local_path)
+            .await
+            .map_err(|e| Error::InvalidArgument(format!("cannot resolve {local_path}: {e}")))?;
         if !canonical_path.starts_with(&canonical_dir) {
             return Err(Error::InvalidArgument(format!(
                 "{local_path} is outside the configured iso-dir ({})",
@@ -540,9 +442,9 @@ impl NanoKvmClient {
 
         // Read from the fd, not the (possibly-swapped) path.
         let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.read_to_end(&mut bytes).await.map_err(|e| {
-            Error::InvalidArgument(format!("failed to read {local_path}: {e}"))
-        })?;
+        file.read_to_end(&mut bytes)
+            .await
+            .map_err(|e| Error::InvalidArgument(format!("failed to read {local_path}: {e}")))?;
 
         let part = reqwest::multipart::Part::bytes(bytes)
             .file_name(filename)
@@ -626,10 +528,18 @@ impl NanoKvmClient {
             .ok_or_else(|| Error::InvalidArgument(format!("unknown key: {key}")))?;
 
         let mut mods = 0u8;
-        if ctrl { mods |= hid::modifier::CTRL_LEFT; }
-        if shift || info.shift { mods |= hid::modifier::SHIFT_LEFT; }
-        if alt { mods |= hid::modifier::ALT_LEFT; }
-        if meta { mods |= hid::modifier::META_LEFT; }
+        if ctrl {
+            mods |= hid::modifier::CTRL_LEFT;
+        }
+        if shift || info.shift {
+            mods |= hid::modifier::SHIFT_LEFT;
+        }
+        if alt {
+            mods |= hid::modifier::ALT_LEFT;
+        }
+        if meta {
+            mods |= hid::modifier::META_LEFT;
+        }
 
         self.ws_send_binary(keyboard_frame(mods, info.code)).await?;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -637,13 +547,10 @@ impl NanoKvmClient {
     }
 
     /// Type `text` character-by-character via the HID WebSocket. For long
-    /// strings use [`paste_text`] instead.
+    /// strings use [Self::paste_text] instead.
     pub async fn send_text_ws(&self, text: &str) -> Result<()> {
-        for c in text.chars() {
-            let Some((code, modifier)) = hid::char_to_keycode(c) else {
-                tracing::warn!(?c, "skipping unmappable character");
-                continue;
-            };
+        let keys = encode_text(text)?;
+        for (code, modifier) in keys {
             self.ws_send_binary(keyboard_frame(modifier, code)).await?;
             tokio::time::sleep(Duration::from_millis(30)).await;
             self.ws_send_binary(keyboard_release_frame()).await?;
@@ -656,17 +563,18 @@ impl NanoKvmClient {
     pub async fn mouse_move(&self, x: i32, y: i32) -> Result<()> {
         let kvm_x = scale_coord(x, self.config.screen_width);
         let kvm_y = scale_coord(y, self.config.screen_height);
-        self.ws_send_binary(mouse_abs_frame(0, kvm_x, kvm_y, 0)).await
+        self.ws_send_binary(mouse_abs_frame(0, kvm_x, kvm_y, 0))
+            .await
     }
 
     /// Click a mouse button, optionally moving to a position first. Uses the
     /// absolute (touchpad) device so screen coordinates land correctly.
     pub async fn mouse_click(
         &self,
-        button: &str,
+        button: MouseButton,
         position: Option<(i32, i32)>,
     ) -> Result<()> {
-        let btn_mask = parse_mouse_button(button)?;
+        let btn_mask = button as u8;
 
         // If the caller asked for a position, move there first and reuse those
         // coordinates for the press/release so the touchpad doesn't relocate.
@@ -680,20 +588,17 @@ impl NanoKvmClient {
             (0, 0)
         };
 
-        self.ws_send_binary(mouse_abs_frame(btn_mask, kx, ky, 0)).await?;
+        self.ws_send_binary(mouse_abs_frame(btn_mask, kx, ky, 0))
+            .await?;
         tokio::time::sleep(Duration::from_millis(50)).await;
         self.ws_send_binary(mouse_abs_frame(0, kx, ky, 0)).await
-    }
-
-    pub async fn tap(&self, x: i32, y: i32) -> Result<()> {
-        self.mouse_click("left", Some((x, y))).await
     }
 
     /// Scroll the mouse wheel. Positive = scroll *down* (kept for parity with
     /// the prior tool description); the HID wheel convention is the opposite,
     /// so we negate when packing.
     pub async fn mouse_scroll(&self, delta: i32) -> Result<()> {
-        let wheel = (-delta).clamp(-127, 127) as i8;
+        let wheel = -delta.clamp(-127, 127) as i8;
         self.ws_send_binary(mouse_abs_frame(0, 0, 0, wheel)).await
     }
 
@@ -722,9 +627,10 @@ impl NanoKvmClient {
     /// Press+release a mouse button via the *relative* device. For BIOS use:
     /// caller is responsible for moving the cursor first via
     /// `mouse_move_relative` (since there's no absolute position to click).
-    pub async fn mouse_click_relative(&self, button: &str) -> Result<()> {
-        let btn_mask = parse_mouse_button(button)?;
-        self.ws_send_binary(mouse_rel_frame(btn_mask, 0, 0, 0)).await?;
+    pub async fn mouse_click_relative(&self, button: MouseButton) -> Result<()> {
+        let btn_mask = button as u8;
+        self.ws_send_binary(mouse_rel_frame(btn_mask, 0, 0, 0))
+            .await?;
         tokio::time::sleep(Duration::from_millis(50)).await;
         self.ws_send_binary(mouse_rel_frame(0, 0, 0, 0)).await
     }
@@ -810,16 +716,50 @@ fn mouse_rel_frame(buttons: u8, dx: i8, dy: i8, wheel: i8) -> Vec<u8> {
     vec![WS_MOUSE, buttons, dx as u8, dy as u8, wheel as u8]
 }
 
-/// Decode an HID button name into the USB HID mouse-button bitmask.
-fn parse_mouse_button(name: &str) -> Result<u8> {
-    match name {
-        "left" => Ok(0x01),
-        "right" => Ok(0x02),
-        "middle" => Ok(0x04),
-        other => Err(Error::InvalidArgument(format!(
-            "unknown mouse button: {other}"
-        ))),
-    }
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[cfg_attr(
+    feature = "mcp",
+    derive(rmcp::schemars::JsonSchema),
+    schemars(crate = "rmcp::schemars")
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    #[default]
+    Left = 1,
+    Right = 2,
+    Middle = 4,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Default)]
+#[cfg_attr(
+    feature = "mcp",
+    derive(rmcp::schemars::JsonSchema),
+    schemars(crate = "rmcp::schemars")
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Layout {
+    #[default]
+    Us,
+    De,
+}
+
+fn encode_text(text: &str) -> Result<Vec<(u8, u8)>> {
+    text.chars()
+        .enumerate()
+        .map(|(index, c)| {
+            hid::char_to_keycode(c).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "unsupported character at index {index}; nothing sent"
+                ))
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn validates_entire_text_before_typing() {
+    assert!(encode_text("hello🙂").is_err());
+    assert_eq!(encode_text("Hi!").unwrap().len(), 3);
 }
 
 const WS_KEYBOARD: u8 = 1;

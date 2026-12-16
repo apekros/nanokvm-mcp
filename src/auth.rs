@@ -31,8 +31,8 @@ pub fn encrypt_password(password: &str) -> String {
 /// tests against known vectors.
 fn encrypt_password_with_salt(password: &str, salt: &[u8; 8]) -> String {
     let (key, iv) = evp_bytes_to_key(NANOKVM_PASSPHRASE, salt);
-    let ciphertext = Aes256CbcEnc::new(&key.into(), &iv.into())
-        .encrypt_padded_vec::<Pkcs7>(password.as_bytes());
+    let ciphertext =
+        Aes256CbcEnc::new(&key.into(), &iv.into()).encrypt_padded_vec::<Pkcs7>(password.as_bytes());
 
     let mut openssl_data = Vec::with_capacity(8 + 8 + ciphertext.len());
     openssl_data.extend_from_slice(b"Salted__");
